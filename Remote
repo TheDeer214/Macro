@@ -1,0 +1,713 @@
+--!strict
+-- SNIPPET 1 OF 4: Services, Remote Scanner & Argument Parser
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+type RemoteItem = RemoteEvent | RemoteFunction
+
+type RemoteState = {
+	Remote: RemoteItem,
+	Executions: number,
+	CodeText: string,
+	ArgText: string,
+}
+
+local stateByRemote: { [RemoteItem]: RemoteState } = {}
+
+local function getDefaultCode(remote: RemoteItem): string
+	local kind = if remote:IsA("RemoteEvent") then "RemoteEvent (:FireServer)" else "RemoteFunction (:InvokeServer)"
+	local attrList: { string } = {}
+	for attrName, attrVal in pairs(remote:GetAttributes()) do
+		table.insert(attrList, string.format("--   %s = %s (%s)", attrName, tostring(attrVal), typeof(attrVal)))
+	end
+	table.sort(attrList)
+	local attrBlock = if #attrList > 0 then table.concat(attrList, "\n") else "--   (none)"
+
+	return table.concat({
+		"-- Client remote inspector (server script source is protected by Roblox)",
+		string.format("-- Name: %s", remote.Name),
+		string.format("-- Class: %s", kind),
+		string.format("-- Path: %s", remote:GetFullName()),
+		"-- Attributes:",
+		attrBlock,
+		"",
+		"-- Edit notes or test snippet here:",
+		string.format("local target = %s", remote:GetFullName()),
+		if remote:IsA("RemoteEvent")
+			then "target:FireServer()"
+			else "local response = target:InvokeServer()",
+	}, "\n")
+end
+
+local function getDefaultArgs(remote: RemoteItem): string
+	return table.concat({
+		string.format("-- target: %s", remote:GetFullName()),
+		"-- Put one argument per line (strings in quotes, numbers, true/false, nil, or JSON arrays/objects)",
+	}, "\n")
+end
+
+local function ensureState(remote: RemoteItem): RemoteState
+	local existing = stateByRemote[remote]
+	if existing then
+		return existing
+	end
+	local created: RemoteState = {
+		Remote = remote,
+		Executions = 0,
+		CodeText = getDefaultCode(remote),
+		ArgText = getDefaultArgs(remote),
+	}
+	stateByRemote[remote] = created
+	return created
+end
+
+local function getRemotes(): { RemoteItem }
+	local list: { RemoteItem } = {}
+	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+		if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
+			ensureState(desc)
+			table.insert(list, desc)
+		end
+	end
+	table.sort(list, function(a, b)
+		return a:GetFullName() < b:GetFullName()
+	end)
+	return list
+end
+
+-- Parses argument lines (skipping the first "-- target: ..." line and comment/blank lines)
+local function parseArguments(argText: string): (boolean, { any }, string?)
+	local args: { any } = {}
+	local lines = string.split(argText, "\n")
+
+	for i = 2, #lines do
+		local raw = lines[i]
+		local trimmed = raw:match("^%s*(.-)%s*$") or ""
+		if trimmed == "" or trimmed:sub(1, 2) == "--" then
+			continue
+		end
+
+		if trimmed == "true" then
+			table.insert(args, true)
+		elseif trimmed == "false" then
+			table.insert(args, false)
+		elseif trimmed == "nil" then
+			table.insert(args, nil)
+		elseif tonumber(trimmed) ~= nil then
+			table.insert(args, tonumber(trimmed))
+		elseif (trimmed:sub(1, 1) == '"' and trimmed:sub(-1, -1) == '"') or (trimmed:sub(1, 1) == "'" and trimmed:sub(-1, -1) == "'") then
+			table.insert(args, trimmed:sub(2, -2))
+		elseif trimmed:sub(1, 1) == "{" or trimmed:sub(1, 1) == "[" then
+			local okDecode, decoded = pcall(function()
+				return HttpService:JSONDecode(trimmed)
+			end)
+			if okDecode then
+				table.insert(args, decoded)
+			else
+				return false, {}, string.format("Line %d invalid JSON table: %s", i, tostring(decoded))
+			end
+		else
+			-- Fallback to plain string if unquoted text is entered
+			table.insert(args, trimmed)
+		end
+	end
+
+	return true, args, nil
+end
+
+--!strict
+-- SNIPPET 2 OF 4: Main Draggable GUI
+
+local mainGui = Instance.new("ScreenGui")
+mainGui.Name = "RemotesMainGui"
+mainGui.DisplayOrder = 10
+mainGui.ResetOnSpawn = false
+mainGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+mainGui.Parent = playerGui
+
+-- Width 25% smaller than screen (0.75), Height 10% smaller than screen (0.90)
+local FULL_SIZE = UDim2.new(0.75, 0, 0.9, 0)
+local COLLAPSED_HEIGHT = 38
+
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "MainFrame"
+mainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+mainFrame.Position = UDim2.fromScale(0.5, 0.5)
+mainFrame.Size = FULL_SIZE
+mainFrame.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+mainFrame.BorderSizePixel = 0
+mainFrame.Active = true
+mainFrame.Parent = mainGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 8)
+mainCorner.Parent = mainFrame
+
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, COLLAPSED_HEIGHT)
+topBar.BackgroundColor3 = Color3.fromRGB(20, 22, 26)
+topBar.BorderSizePixel = 0
+topBar.Active = true
+topBar.ZIndex = 2
+topBar.Parent = mainFrame
+
+local topCorner = Instance.new("UICorner")
+topCorner.CornerRadius = UDim.new(0, 8)
+topCorner.Parent = topBar
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Name = "TitleLabel"
+titleLabel.Size = UDim2.new(1, -112, 1, 0)
+titleLabel.Position = UDim2.fromOffset(12, 0)
+titleLabel.BackgroundTransparency = 1
+titleLabel.Text = "Client -> Server Remotes"
+titleLabel.TextColor3 = Color3.fromRGB(235, 238, 245)
+titleLabel.TextSize = 14
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+titleLabel.ZIndex = 3
+titleLabel.Parent = topBar
+
+local refreshBtn = Instance.new("TextButton")
+refreshBtn.Name = "RefreshButton"
+refreshBtn.Size = UDim2.fromOffset(64, 24)
+refreshBtn.Position = UDim2.new(1, -104, 0.5, -12)
+refreshBtn.BackgroundColor3 = Color3.fromRGB(52, 96, 185)
+refreshBtn.Text = "Refresh"
+refreshBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+refreshBtn.TextSize = 12
+refreshBtn.Font = Enum.Font.GothamMedium
+refreshBtn.ZIndex = 3
+refreshBtn.Parent = topBar
+
+local refreshCorner = Instance.new("UICorner")
+refreshCorner.CornerRadius = UDim.new(0, 5)
+refreshCorner.Parent = refreshBtn
+
+local toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "CollapseToggleButton"
+toggleBtn.Size = UDim2.fromOffset(28, 24)
+toggleBtn.Position = UDim2.new(1, -34, 0.5, -12)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(58, 62, 72)
+toggleBtn.Text = "-"
+toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.TextSize = 16
+toggleBtn.Font = Enum.Font.GothamBold
+toggleBtn.ZIndex = 3
+toggleBtn.Parent = topBar
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 5)
+toggleCorner.Parent = toggleBtn
+
+local bodyFrame = Instance.new("Frame")
+bodyFrame.Name = "BodyFrame"
+bodyFrame.Size = UDim2.new(1, -16, 1, -(COLLAPSED_HEIGHT + 14))
+bodyFrame.Position = UDim2.fromOffset(8, COLLAPSED_HEIGHT + 6)
+bodyFrame.BackgroundTransparency = 1
+bodyFrame.ZIndex = 2
+bodyFrame.Parent = mainFrame
+
+local scrollFrame = Instance.new("ScrollingFrame")
+scrollFrame.Name = "RemotesList"
+scrollFrame.Size = UDim2.fromScale(1, 1)
+scrollFrame.BackgroundColor3 = Color3.fromRGB(22, 24, 28)
+scrollFrame.BorderSizePixel = 0
+scrollFrame.ScrollBarThickness = 6
+scrollFrame.CanvasSize = UDim2.fromOffset(0, 0)
+scrollFrame.ZIndex = 2
+scrollFrame.Parent = bodyFrame
+
+local scrollCorner = Instance.new("UICorner")
+scrollCorner.CornerRadius = UDim.new(0, 6)
+scrollCorner.Parent = scrollFrame
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.Padding = UDim.new(0, 6)
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Parent = scrollFrame
+
+local listPadding = Instance.new("UIPadding")
+listPadding.PaddingTop = UDim.new(0, 8)
+listPadding.PaddingBottom = UDim.new(0, 8)
+listPadding.PaddingLeft = UDim.new(0, 8)
+listPadding.PaddingRight = UDim.new(0, 8)
+listPadding.Parent = scrollFrame
+
+local isCollapsed = false
+local savedSize = FULL_SIZE
+
+toggleBtn.MouseButton1Click:Connect(function()
+	isCollapsed = not isCollapsed
+	if isCollapsed then
+		savedSize = mainFrame.Size
+		bodyFrame.Visible = false
+		toggleBtn.Text = "+"
+		mainFrame.Size = UDim2.new(savedSize.X.Scale, savedSize.X.Offset, 0, COLLAPSED_HEIGHT)
+	else
+		bodyFrame.Visible = true
+		toggleBtn.Text = "-"
+		mainFrame.Size = savedSize
+	end
+end)
+
+--!strict
+-- SNIPPET 3 OF 4: Separate Remote Inspector GUI
+
+local inspectorGui = Instance.new("ScreenGui")
+inspectorGui.Name = "RemoteDetailGui"
+inspectorGui.DisplayOrder = 50 -- Higher than mainGui (10)
+inspectorGui.ResetOnSpawn = false
+inspectorGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+inspectorGui.Enabled = false
+inspectorGui.Parent = playerGui
+
+local detailFrame = Instance.new("Frame")
+detailFrame.Name = "DetailFrame"
+detailFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+detailFrame.Position = UDim2.fromScale(0.5, 0.5)
+detailFrame.Size = FULL_SIZE -- Same size as main GUI
+detailFrame.BackgroundColor3 = Color3.fromRGB(28, 30, 36)
+detailFrame.BorderSizePixel = 0
+detailFrame.Active = true
+detailFrame.ZIndex = 20
+detailFrame.Parent = inspectorGui
+
+local detailCorner = Instance.new("UICorner")
+detailCorner.CornerRadius = UDim.new(0, 8)
+detailCorner.Parent = detailFrame
+
+local detailTopBar = Instance.new("Frame")
+detailTopBar.Name = "DetailTopBar"
+detailTopBar.Size = UDim2.new(1, 0, 0, 38)
+detailTopBar.BackgroundColor3 = Color3.fromRGB(20, 22, 26)
+detailTopBar.BorderSizePixel = 0
+detailTopBar.Active = true
+detailTopBar.ZIndex = 21
+detailTopBar.Parent = detailFrame
+
+local detailTitle = Instance.new("TextLabel")
+detailTitle.Name = "DetailTitle"
+detailTitle.Size = UDim2.new(1, -48, 1, 0)
+detailTitle.Position = UDim2.fromOffset(12, 0)
+detailTitle.BackgroundTransparency = 1
+detailTitle.Text = "Remote Inspector"
+detailTitle.TextColor3 = Color3.fromRGB(235, 238, 245)
+detailTitle.TextSize = 14
+detailTitle.Font = Enum.Font.GothamBold
+detailTitle.TextXAlignment = Enum.TextXAlignment.Left
+detailTitle.TextTruncate = Enum.TextTruncate.AtEnd
+detailTitle.ZIndex = 22
+detailTitle.Parent = detailTopBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Name = "CloseButton"
+closeBtn.Size = UDim2.fromOffset(28, 24)
+closeBtn.Position = UDim2.new(1, -34, 0.5, -12)
+closeBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 65)
+closeBtn.Text = "x"
+closeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+closeBtn.TextSize = 14
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.ZIndex = 22
+closeBtn.Parent = detailTopBar
+
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 5)
+closeCorner.Parent = closeBtn
+
+local actionBar = Instance.new("Frame")
+actionBar.Name = "ActionBar"
+actionBar.Size = UDim2.new(1, -16, 0, 34)
+actionBar.Position = UDim2.fromOffset(8, 44)
+actionBar.BackgroundColor3 = Color3.fromRGB(36, 39, 46)
+actionBar.BorderSizePixel = 0
+actionBar.ZIndex = 21
+actionBar.Parent = detailFrame
+
+local actionCorner = Instance.new("UICorner")
+actionCorner.CornerRadius = UDim.new(0, 6)
+actionCorner.Parent = actionBar
+
+local runBtn = Instance.new("TextButton")
+runBtn.Name = "RunButton"
+runBtn.Size = UDim2.fromOffset(74, 24)
+runBtn.Position = UDim2.fromOffset(6, 5)
+runBtn.BackgroundColor3 = Color3.fromRGB(46, 145, 95)
+runBtn.Text = "Run"
+runBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+runBtn.TextSize = 12
+runBtn.Font = Enum.Font.GothamBold
+runBtn.ZIndex = 22
+runBtn.Parent = actionBar
+
+local runCorner = Instance.new("UICorner")
+runCorner.CornerRadius = UDim.new(0, 5)
+runCorner.Parent = runBtn
+
+local argToggleBtn = Instance.new("TextButton")
+argToggleBtn.Name = "ArgumentToggleButton"
+argToggleBtn.Size = UDim2.fromOffset(92, 24)
+argToggleBtn.Position = UDim2.fromOffset(86, 5)
+argToggleBtn.BackgroundColor3 = Color3.fromRGB(120, 82, 195)
+argToggleBtn.Text = "Argument"
+argToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+argToggleBtn.TextSize = 12
+argToggleBtn.Font = Enum.Font.GothamBold
+argToggleBtn.ZIndex = 22
+argToggleBtn.Parent = actionBar
+
+local argCorner = Instance.new("UICorner")
+argCorner.CornerRadius = UDim.new(0, 5)
+argCorner.Parent = argToggleBtn
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Name = "StatusLabel"
+statusLabel.Size = UDim2.new(1, -190, 1, 0)
+statusLabel.Position = UDim2.fromOffset(186, 0)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Text = "Idle"
+statusLabel.TextColor3 = Color3.fromRGB(190, 196, 208)
+statusLabel.TextSize = 12
+statusLabel.Font = Enum.Font.Code
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+statusLabel.ZIndex = 22
+statusLabel.Parent = actionBar
+
+-- Scrolling Code Editor with Line Numbers
+local editorScroll = Instance.new("ScrollingFrame")
+editorScroll.Name = "CodeEditorScroll"
+editorScroll.Size = UDim2.new(1, -16, 1, -88)
+editorScroll.Position = UDim2.fromOffset(8, 82)
+editorScroll.BackgroundColor3 = Color3.fromRGB(20, 22, 26)
+editorScroll.BorderSizePixel = 0
+editorScroll.ScrollBarThickness = 6
+editorScroll.CanvasSize = UDim2.fromOffset(0, 0)
+editorScroll.ZIndex = 21
+editorScroll.Parent = detailFrame
+
+local editorCorner = Instance.new("UICorner")
+editorCorner.CornerRadius = UDim.new(0, 6)
+editorCorner.Parent = editorScroll
+
+local LINE_HEIGHT = 18
+local GUTTER_WIDTH = 44
+
+local lineNumbersLabel = Instance.new("TextLabel")
+lineNumbersLabel.Name = "LineNumbers"
+lineNumbersLabel.Size = UDim2.new(0, GUTTER_WIDTH, 1, 0)
+lineNumbersLabel.Position = UDim2.fromOffset(0, 0)
+lineNumbersLabel.BackgroundColor3 = Color3.fromRGB(16, 18, 22)
+lineNumbersLabel.BorderSizePixel = 0
+lineNumbersLabel.Text = "1"
+lineNumbersLabel.TextColor3 = Color3.fromRGB(120, 128, 145)
+lineNumbersLabel.TextSize = 13
+lineNumbersLabel.Font = Enum.Font.Code
+lineNumbersLabel.TextXAlignment = Enum.TextXAlignment.Right
+lineNumbersLabel.TextYAlignment = Enum.TextYAlignment.Top
+lineNumbersLabel.ZIndex = 22
+lineNumbersLabel.Parent = editorScroll
+
+local gutterPad = Instance.new("UIPadding")
+gutterPad.PaddingTop = UDim.new(0, 8)
+gutterPad.PaddingRight = UDim.new(0, 8)
+gutterPad.Parent = lineNumbersLabel
+
+local codeBox = Instance.new("TextBox")
+codeBox.Name = "CodeEditorBox"
+codeBox.Size = UDim2.new(1, -(GUTTER_WIDTH + 16), 1, 0)
+codeBox.Position = UDim2.fromOffset(GUTTER_WIDTH + 8, 0)
+codeBox.BackgroundTransparency = 1
+codeBox.ClearTextOnFocus = false
+codeBox.MultiLine = true
+codeBox.TextWrapped = false
+codeBox.Text = ""
+codeBox.TextColor3 = Color3.fromRGB(230, 235, 245)
+codeBox.TextSize = 13
+codeBox.Font = Enum.Font.Code
+codeBox.TextXAlignment = Enum.TextXAlignment.Left
+codeBox.TextYAlignment = Enum.TextYAlignment.Top
+codeBox.ZIndex = 22
+codeBox.Parent = editorScroll
+
+local codePad = Instance.new("UIPadding")
+codePad.PaddingTop = UDim.new(0, 8)
+codePad.PaddingBottom = UDim.new(0, 8)
+codePad.Parent = codeBox
+
+--!strict
+-- SNIPPET 4 OF 4: Card List Builder, Execution Logic, Mode Toggling & Dragging
+
+local selectedState: RemoteState? = nil
+local isArgumentMode = false
+local countLabelsByRemote: { [RemoteItem]: TextLabel } = {}
+
+local function refreshLineNumbersAndCanvas()
+	local text = codeBox.Text
+	local lines = string.split(text, "\n")
+	local lineCount = math.max(#lines, 1)
+
+	local nums: { string } = {}
+	for i = 1, lineCount do
+		table.insert(nums, tostring(i))
+	end
+	lineNumbersLabel.Text = table.concat(nums, "\n")
+
+	local contentHeight = lineCount * LINE_HEIGHT + 24
+	local textWidth = codeBox.TextBounds.X + GUTTER_WIDTH + 32
+	lineNumbersLabel.Size = UDim2.new(0, GUTTER_WIDTH, 0, contentHeight)
+	codeBox.Size = UDim2.new(0, math.max(textWidth, 300), 0, contentHeight)
+	editorScroll.CanvasSize = UDim2.fromOffset(math.max(textWidth, scrollFrame.AbsoluteSize.X), contentHeight)
+end
+
+local function saveCurrentEditorToState()
+	if not selectedState then
+		return
+	end
+	if isArgumentMode then
+		-- Preserve "-- target: ..." on line 1 if user deleted it
+		local expectedHeader = string.format("-- target: %s", selectedState.Remote:GetFullName())
+		local lines = string.split(codeBox.Text, "\n")
+		if lines[1] ~= expectedHeader then
+			if lines[1] and lines[1]:sub(1, 10) == "-- target:" then
+				lines[1] = expectedHeader
+			else
+				table.insert(lines, 1, expectedHeader)
+			end
+		end
+		selectedState.ArgText = table.concat(lines, "\n")
+	else
+		selectedState.CodeText = codeBox.Text
+	end
+end
+
+local function loadModeIntoEditor()
+	if not selectedState then
+		return
+	end
+	if isArgumentMode then
+		argToggleBtn.Text = "Code"
+		codeBox.Text = selectedState.ArgText
+	else
+		argToggleBtn.Text = "Argument"
+		codeBox.Text = selectedState.CodeText
+	end
+	refreshLineNumbersAndCanvas()
+end
+
+local function openRemoteInspector(remote: RemoteItem)
+	-- Reset view when selecting a different remote
+	local st = ensureState(remote)
+	selectedState = st
+	isArgumentMode = false
+
+	detailTitle.Text = string.format("[%s] %s", remote.ClassName, remote:GetFullName())
+	statusLabel.Text = "Selected: " .. remote.Name
+	statusLabel.TextColor3 = Color3.fromRGB(190, 196, 208)
+
+	loadModeIntoEditor()
+	inspectorGui.Enabled = true
+end
+
+closeBtn.MouseButton1Click:Connect(function()
+	saveCurrentEditorToState()
+	inspectorGui.Enabled = false
+	selectedState = nil
+end)
+
+argToggleBtn.MouseButton1Click:Connect(function()
+	if not selectedState then
+		return
+	end
+	saveCurrentEditorToState()
+	isArgumentMode = not isArgumentMode
+	loadModeIntoEditor()
+end)
+
+codeBox:GetPropertyChangedSignal("Text"):Connect(function()
+	refreshLineNumbersAndCanvas()
+end)
+
+runBtn.MouseButton1Click:Connect(function()
+	if not selectedState then
+		return
+	end
+	saveCurrentEditorToState()
+
+	local st = selectedState
+	local remote = st.Remote
+	local okArgs, parsedArgs, argErr = parseArguments(st.ArgText)
+	if not okArgs then
+		statusLabel.Text = "Arg Error: " .. tostring(argErr)
+		statusLabel.TextColor3 = Color3.fromRGB(255, 115, 115)
+		return
+	end
+
+	st.Executions += 1
+	local countLbl = countLabelsByRemote[remote]
+	if countLbl then
+		countLbl.Text = string.format("(%d)", st.Executions)
+	end
+
+	statusLabel.Text = "Running..."
+	statusLabel.TextColor3 = Color3.fromRGB(235, 238, 245)
+
+	task.spawn(function()
+		if remote:IsA("RemoteEvent") then
+			local ok, err = pcall(function()
+				remote:FireServer(table.unpack(parsedArgs))
+			end)
+			if selectedState == st then
+				if ok then
+					statusLabel.Text = string.format("Fired (%d args)", #parsedArgs)
+					statusLabel.TextColor3 = Color3.fromRGB(115, 235, 165)
+				else
+					statusLabel.Text = "Error: " .. tostring(err)
+					statusLabel.TextColor3 = Color3.fromRGB(255, 115, 115)
+				end
+			end
+		elseif remote:IsA("RemoteFunction") then
+			local ok, result = pcall(function()
+				return remote:InvokeServer(table.unpack(parsedArgs))
+			end)
+			if selectedState == st then
+				if ok then
+					statusLabel.Text = "Returned: " .. tostring(result)
+					statusLabel.TextColor3 = Color3.fromRGB(165, 205, 255)
+				else
+					statusLabel.Text = "Error: " .. tostring(result)
+					statusLabel.TextColor3 = Color3.fromRGB(255, 115, 115)
+				end
+			end
+		end
+	end)
+end)
+
+local function rebuildCards()
+	for _, child in ipairs(scrollFrame:GetChildren()) do
+		if child:IsA("Frame") then
+			child:Destroy()
+		end
+	end
+	table.clear(countLabelsByRemote)
+
+	local remotes = getRemotes()
+	titleLabel.Text = string.format("Client -> Server Remotes (%d)", #remotes)
+
+	for i, remote in ipairs(remotes) do
+		local st = ensureState(remote)
+
+		local card = Instance.new("Frame")
+		card.Name = "RemoteCard_" .. tostring(i)
+		card.LayoutOrder = i
+		card.Size = UDim2.new(1, -12, 0, 38)
+		card.BackgroundColor3 = Color3.fromRGB(36, 39, 46)
+		card.BorderSizePixel = 0
+		card.ZIndex = 3
+		card.Parent = scrollFrame
+
+		local cardCorner = Instance.new("UICorner")
+		cardCorner.CornerRadius = UDim.new(0, 6)
+		cardCorner.Parent = card
+
+		local countLabel = Instance.new("TextLabel")
+		countLabel.Name = "ExecCount"
+		countLabel.Size = UDim2.fromOffset(64, 1, 0)
+		countLabel.Position = UDim2.new(1, -72, 0, 0)
+		countLabel.BackgroundTransparency = 1
+		countLabel.Text = string.format("(%d)", st.Executions)
+		countLabel.TextColor3 = Color3.fromRGB(145, 210, 255)
+		countLabel.TextSize = 13
+		countLabel.Font = Enum.Font.Code
+		countLabel.TextXAlignment = Enum.TextXAlignment.Right
+		countLabel.ZIndex = 4
+		countLabel.Parent = card
+		countLabelsByRemote[remote] = countLabel
+
+		local cardBtn = Instance.new("TextButton")
+		cardBtn.Name = "SelectButton"
+		cardBtn.Size = UDim2.new(1, -80, 1, 0)
+		cardBtn.Position = UDim2.fromOffset(0, 0)
+		cardBtn.BackgroundTransparency = 1
+		cardBtn.Text = ""
+		cardBtn.ZIndex = 4
+		cardBtn.Parent = card
+
+		local infoLabel = Instance.new("TextLabel")
+		infoLabel.Name = "RemoteInfo"
+		infoLabel.Size = UDim2.new(1, -12, 1, 0)
+		infoLabel.Position = UDim2.fromOffset(10, 0)
+		infoLabel.BackgroundTransparency = 1
+		infoLabel.Text = string.format("[%s] %s  (%s)", if remote:IsA("RemoteEvent") then "Event" else "Func", remote.Name, remote:GetFullName())
+		infoLabel.TextColor3 = Color3.fromRGB(230, 234, 242)
+		infoLabel.TextSize = 12
+		infoLabel.Font = Enum.Font.Code
+		infoLabel.TextXAlignment = Enum.TextXAlignment.Left
+		infoLabel.TextTruncate = Enum.TextTruncate.AtEnd
+		infoLabel.ZIndex = 5
+		infoLabel.Parent = cardBtn
+
+		cardBtn.MouseButton1Click:Connect(function()
+			openRemoteInspector(remote)
+		end)
+	end
+
+	task.defer(function()
+		scrollFrame.CanvasSize = UDim2.fromOffset(0, listLayout.AbsoluteContentSize.Y + 16)
+	end)
+end
+
+refreshBtn.MouseButton1Click:Connect(rebuildCards)
+rebuildCards()
+
+-- Reusable drag helper for both mainFrame and detailFrame
+local function makeDraggable(handle: GuiObject, target: GuiObject)
+	local dragging = false
+	local dragInput: InputObject? = nil
+	local dragStart = Vector3.zero
+	local startPos = target.Position
+
+	handle.InputBegan:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = target.Position
+
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+
+	handle.InputChanged:Connect(function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+
+	UserInputService.InputChanged:Connect(function(input: InputObject)
+		if dragging and input == dragInput then
+			local delta = input.Position - dragStart
+			target.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
+makeDraggable(topBar, mainFrame)
+makeDraggable(detailTopBar, detailFrame)
